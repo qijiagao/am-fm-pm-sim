@@ -101,6 +101,34 @@ def pm_signal(Am, fm, kp, Ac, fc, t):
     return message, carrier, pm_sig
 
 
+def compute_spectrum(mode, Am, fm, third, Ac, fc):
+    # 高采样率 FFT：采样率 20000 Hz、点数 20000，频率分辨率为 1 Hz
+    # 由于 fm 与 fc 均为整数 Hz，1 秒窗口包含整数个周期，可避免频谱泄漏
+    fs = 20000.0
+    n_fft = 20000
+    t_sig = np.arange(n_fft) / fs
+    if mode == "AM":
+        sig = am_signal(Am, fm, third, Ac, fc, t_sig)[2]
+        raw_span = max(2.0 * fm + 5.0, 20.0)
+    elif mode == "FM":
+        sig = fm_signal(Am, fm, third, Ac, fc, t_sig)[2]
+        raw_span = max(2.0 * fm, 1.6 * third + 2.0 * fm, 20.0)
+    else:
+        sig = pm_signal(Am, fm, third, Ac, fc, t_sig)[2]
+        raw_span = max(2.0 * fm, 1.6 * third * fm + 2.0 * fm, 20.0)
+    half_span = float(int(np.ceil(raw_span / 20.0)) * 20)
+    spec_complex = np.fft.rfft(sig)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+    mag_one_sided = 2.0 * np.abs(spec_complex) / n_fft
+    norm = Ac if Ac > 1e-9 else 1.0
+    f_min = max(0.0, fc - half_span)
+    f_max = min(fs / 2.0, fc + half_span)
+    mask = (freqs >= f_min) & (freqs <= f_max)
+    f_sel = np.round(freqs[mask], 2).tolist()
+    m_sel = np.round((mag_one_sided / norm)[mask], 5).tolist()
+    return f_sel, m_sel, round(float(f_min), 1), round(float(f_max), 1)
+
+
 def build_wave_html(mode, Am, fm, third, Ac, fc):
     html_template = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -149,6 +177,9 @@ def build_wave_html(mode, Am, fm, third, Ac, fc):
     background: #ffffff;
     border-radius: 8px;
   }
+  #canvasSpec {
+    height: 175px;
+  }
 </style>
 </head>
 <body>
@@ -160,6 +191,7 @@ def build_wave_html(mode, Am, fm, third, Ac, fc):
   <div class="canvas-box"><canvas id="canvasMsg"></canvas></div>
   <div class="canvas-box"><canvas id="canvasCar"></canvas></div>
   <div class="canvas-box"><canvas id="canvasMod"></canvas></div>
+  <div class="canvas-box"><canvas id="canvasSpec"></canvas></div>
 </div>
 <script>
 const params = **PARAMS**;
@@ -181,6 +213,7 @@ const resetBtn = document.getElementById('resetBtn');
 const canvasMsg = document.getElementById('canvasMsg');
 const canvasCar = document.getElementById('canvasCar');
 const canvasMod = document.getElementById('canvasMod');
+const canvasSpec = document.getElementById('canvasSpec');
 
 const plots = [
   {
@@ -342,10 +375,91 @@ function drawPlot(plot) {
   ctx.stroke();
 }
 
+function drawSpec() {
+  const fitted = fitCanvas(canvasSpec);
+  const ctx = fitted.ctx;
+  const w = fitted.w;
+  const h = fitted.h;
+  const padLeft = 58;
+  const padRight = 14;
+  const padTop = 26;
+  const padBottom = 36;
+  const plotW = w - padLeft - padRight;
+  const plotH = h - padTop - padBottom;
+  const fMin = params.specMin;
+  const fMax = params.specMax;
+  const fSpan = (fMax - fMin) > 0 ? (fMax - fMin) : 1;
+  const yMax = 1.1;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.fillStyle = '#3498db';
+  ctx.font = 'bold 13px "Microsoft YaHei", "SimHei", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(params.mode + ' 已调信号频谱（FFT 幅度谱）', 8, 18);
+
+  ctx.fillStyle = '#888888';
+  ctx.font = '10px "Microsoft YaHei", "SimHei", sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('纵轴按载波幅度 Ac 归一化', w - padRight, 18);
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1.0];
+  ctx.strokeStyle = 'rgba(128, 128, 128, 0.25)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let j = 0; j < yTicks.length; j++) {
+    const y = padTop + plotH * (1 - yTicks[j] / yMax);
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(padLeft + plotW, y);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = '#3498db';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < params.specF.length; i++) {
+    const m = params.specM[i];
+    if (m < 0.004) { continue; }
+    const x = padLeft + plotW * ((params.specF[i] - fMin) / fSpan);
+    const yTop = padTop + plotH * (1 - m / yMax);
+    ctx.moveTo(x, padTop + plotH);
+    ctx.lineTo(x, yTop);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = '#999999';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padLeft, padTop);
+  ctx.lineTo(padLeft, padTop + plotH);
+  ctx.lineTo(padLeft + plotW, padTop + plotH);
+  ctx.stroke();
+
+  ctx.fillStyle = '#777777';
+  ctx.font = '10px "Microsoft YaHei", "SimHei", sans-serif';
+  for (let k = 0; k <= 4; k++) {
+    const fv = fMin + fSpan * (k / 4);
+    const x = padLeft + plotW * (k / 4);
+    ctx.textAlign = k === 0 ? 'left' : (k === 4 ? 'right' : 'center');
+    ctx.textBaseline = 'top';
+    ctx.fillText(fv.toFixed(1) + ' Hz', x, padTop + plotH + 6);
+  }
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (let j = 0; j < yTicks.length; j++) {
+    const y = padTop + plotH * (1 - yTicks[j] / yMax);
+    ctx.fillText(yTicks[j].toFixed(2), padLeft - 7, y);
+  }
+}
+
 function drawAll() {
   for (let i = 0; i < plots.length; i++) {
     drawPlot(plots[i]);
   }
+  drawSpec();
 }
 
 function animate() {
@@ -379,12 +493,16 @@ requestAnimationFrame(animate);
 </script>
 </body>
 </html>"""
+    spec_f, spec_m, spec_min, spec_max = compute_spectrum(mode, Am, fm, third, Ac, fc)
     if mode == "AM":
-        params = {"mode": mode, "Am": Am, "fm": fm, "mu": third, "Ac": Ac, "fc": fc}
+        params = {"mode": mode, "Am": Am, "fm": fm, "mu": third, "Ac": Ac, "fc": fc,
+                  "specF": spec_f, "specM": spec_m, "specMin": spec_min, "specMax": spec_max}
     elif mode == "FM":
-        params = {"mode": mode, "Am": Am, "fm": fm, "df": third, "Ac": Ac, "fc": fc}
+        params = {"mode": mode, "Am": Am, "fm": fm, "df": third, "Ac": Ac, "fc": fc,
+                  "specF": spec_f, "specM": spec_m, "specMin": spec_min, "specMax": spec_max}
     else:
-        params = {"mode": mode, "Am": Am, "fm": fm, "kp": third, "Ac": Ac, "fc": fc}
+        params = {"mode": mode, "Am": Am, "fm": fm, "kp": third, "Ac": Ac, "fc": fc,
+                  "specF": spec_f, "specM": spec_m, "specMin": spec_min, "specMax": spec_max}
     return html_template.replace("**PARAMS**", json.dumps(params))
 
 
@@ -479,14 +597,14 @@ with st.container(border=True):
         )
     with am_right:
         am_html = build_wave_html("AM", Am, fm, mu, Ac, fc)
-        st.components.v1.html(am_html, height=600)
+        st.components.v1.html(am_html, height=820)
         st.markdown(
             "<span style='color:red'>■ 消息信号</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:green'>■ 载波</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:blue'>■ 已调信号</span>",
             unsafe_allow_html=True,
         )
-        code_str = f"""# 幅度调制 (AM) 独立可运行脚本
+        code_str = f"""# 幅度调制 (AM) 独立可运行脚本（含 FFT 频谱）
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -501,30 +619,46 @@ mu = {mu}
 Ac = {Ac}
 fc = {fc}
 
-# 时间轴
+# 时域波形
 t = np.linspace(0, 1, 3000)
-
-# 消息信号、载波、AM 已调信号
 message = Am * np.cos(2 * np.pi * fm * t)
 carrier = Ac * np.cos(2 * np.pi * fc * t)
 am_sig = Ac * (1 + mu * np.cos(2 * np.pi * fm * t)) * np.cos(2 * np.pi * fc * t)
 
-# 绘图
-fig, ax = plt.subplots(figsize=(10, 3.8), dpi=100)
+# 频域频谱：NumPy FFT 计算，频率分辨率 1 Hz
+fs = 20000
+n_fft = 20000
+t_sig = np.arange(n_fft) / fs
+s_fft = Ac * (1 + mu * np.cos(2 * np.pi * fm * t_sig)) * np.cos(2 * np.pi * fc * t_sig)
+freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+mag = 2.0 * np.abs(np.fft.rfft(s_fft)) / n_fft
+norm = Ac if Ac > 1e-9 else 1.0
+half_span = float(int(np.ceil(max(2.0 * fm + 5.0, 20.0) / 20.0)) * 20)
+mask = (freqs >= max(0.0, fc - half_span)) & (freqs <= fc + half_span)
+
+# 绘图：上方时域波形，下方已调信号幅度谱
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.5), dpi=100)
 fig.patch.set_facecolor('white')
-ax.set_facecolor('white')
-ax.plot(t, message, color='red', label='消息信号', linewidth=1.2)
-ax.plot(t, carrier, color='green', label='载波', linewidth=1.2)
-ax.plot(t, am_sig, color='blue', label='已调信号', linewidth=1.2)
-ax.set_xlabel('时间 (s)')
-ax.set_ylabel('幅度')
-ax.set_xlim(0, 1)
-ax.set_ylim(-6, 6)
-ax.grid(True, color='lightgray', alpha=0.25)
-ax.tick_params(labelsize=9)
-ax.spines['top'].set_visible(False)
-ax.spines['right'].set_visible(False)
-ax.legend(frameon=False, loc='upper right')
+ax1.plot(t, message, color='red', label='消息信号', linewidth=1.2)
+ax1.plot(t, carrier, color='green', label='载波', linewidth=1.2)
+ax1.plot(t, am_sig, color='blue', label='已调信号', linewidth=1.2)
+ax1.set_title('AM 时域波形')
+ax1.set_xlabel('时间 (s)')
+ax1.set_ylabel('幅度')
+ax1.set_xlim(0, 1)
+ax1.set_ylim(-6, 6)
+ax1.grid(True, color='lightgray', alpha=0.25)
+ax1.tick_params(labelsize=9)
+ax1.legend(frameon=False, loc='upper right', ncol=3)
+
+ax2.vlines(freqs[mask], 0, (mag / norm)[mask], color='#3498db', linewidth=1.4)
+ax2.set_title('AM 已调信号频谱（FFT 幅度谱，按载波幅度归一化）')
+ax2.set_xlabel('频率 (Hz)')
+ax2.set_ylabel('归一化幅度')
+ax2.set_ylim(0, 1.15)
+ax2.grid(True, color='lightgray', alpha=0.25)
+ax2.tick_params(labelsize=9)
+plt.tight_layout()
 plt.show()
 """
         with st.expander("📄 查看生成此波形的 Python 代码", expanded=False):
@@ -602,14 +736,14 @@ with st.container(border=True):
         )
     with fm_right:
         fm_html = build_wave_html("FM", fm_Am, fm_fm, fm_df, fm_Ac, fm_fc)
-        st.components.v1.html(fm_html, height=600)
+        st.components.v1.html(fm_html, height=820)
         st.markdown(
             "<span style='color:red'>■ 消息信号</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:green'>■ 载波</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:blue'>■ 已调信号</span>",
             unsafe_allow_html=True,
         )
-        code_str = f"""# 频率调制 (FM) 独立可运行脚本
+        code_str = f"""# 频率调制 (FM) 独立可运行脚本（含 FFT 频谱）
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -624,30 +758,46 @@ df = {fm_df}
 Ac = {fm_Ac}
 fc = {fm_fc}
 
-# 时间轴
+# 时域波形
 t = np.linspace(0, 1, 3000)
-
-# 消息信号、载波、FM 已调信号
 message = Am * np.cos(2 * np.pi * fm * t)
 carrier = Ac * np.cos(2 * np.pi * fc * t)
 fm_sig = Ac * np.cos(2 * np.pi * fc * t + (df / fm) * np.sin(2 * np.pi * fm * t))
 
-# 绘图
-fig, ax = plt.subplots(figsize=(10, 3.8), dpi=100)
+# 频域频谱：NumPy FFT 计算，频率分辨率 1 Hz
+fs = 20000
+n_fft = 20000
+t_sig = np.arange(n_fft) / fs
+s_fft = Ac * np.cos(2 * np.pi * fc * t_sig + (df / fm) * np.sin(2 * np.pi * fm * t_sig))
+freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+mag = 2.0 * np.abs(np.fft.rfft(s_fft)) / n_fft
+norm = Ac if Ac > 1e-9 else 1.0
+half_span = float(int(np.ceil(max(2.0 * fm, 1.6 * df + 2.0 * fm, 20.0) / 20.0)) * 20)
+mask = (freqs >= max(0.0, fc - half_span)) & (freqs <= fc + half_span)
+
+# 绘图：上方时域波形，下方已调信号幅度谱
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.5), dpi=100)
 fig.patch.set_facecolor('white')
-ax.set_facecolor('white')
-ax.plot(t, message, color='red', label='消息信号', linewidth=1.2)
-ax.plot(t, carrier, color='green', label='载波', linewidth=1.2)
-ax.plot(t, fm_sig, color='blue', label='已调信号', linewidth=1.2)
-ax.set_xlabel('时间 (s)')
-ax.set_ylabel('幅度')
-ax.set_xlim(0, 1)
-ax.set_ylim(-6, 6)
-ax.grid(True, color='lightgray', alpha=0.25)
-ax.tick_params(labelsize=9)
-ax.spines['top'].set_visible(False)
-ax.spines['right'].set_visible(False)
-ax.legend(frameon=False, loc='upper right')
+ax1.plot(t, message, color='red', label='消息信号', linewidth=1.2)
+ax1.plot(t, carrier, color='green', label='载波', linewidth=1.2)
+ax1.plot(t, fm_sig, color='blue', label='已调信号', linewidth=1.2)
+ax1.set_title('FM 时域波形')
+ax1.set_xlabel('时间 (s)')
+ax1.set_ylabel('幅度')
+ax1.set_xlim(0, 1)
+ax1.set_ylim(-6, 6)
+ax1.grid(True, color='lightgray', alpha=0.25)
+ax1.tick_params(labelsize=9)
+ax1.legend(frameon=False, loc='upper right', ncol=3)
+
+ax2.vlines(freqs[mask], 0, (mag / norm)[mask], color='#3498db', linewidth=1.2)
+ax2.set_title('FM 已调信号频谱（FFT 幅度谱，按载波幅度归一化）')
+ax2.set_xlabel('频率 (Hz)')
+ax2.set_ylabel('归一化幅度')
+ax2.set_ylim(0, 1.15)
+ax2.grid(True, color='lightgray', alpha=0.25)
+ax2.tick_params(labelsize=9)
+plt.tight_layout()
 plt.show()
 """
         with st.expander("📄 查看生成此波形的 Python 代码", expanded=False):
@@ -724,14 +874,14 @@ with st.container(border=True):
         )
     with pm_right:
         pm_html = build_wave_html("PM", pm_Am, pm_fm, pm_kp, pm_Ac, pm_fc)
-        st.components.v1.html(pm_html, height=600)
+        st.components.v1.html(pm_html, height=820)
         st.markdown(
             "<span style='color:red'>■ 消息信号</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:green'>■ 载波</span>&nbsp;&nbsp;&nbsp;"
             "<span style='color:blue'>■ 已调信号</span>",
             unsafe_allow_html=True,
         )
-        code_str = f"""# 相位调制 (PM) 独立可运行脚本
+        code_str = f"""# 相位调制 (PM) 独立可运行脚本（含 FFT 频谱）
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -746,30 +896,46 @@ kp = {pm_kp}
 Ac = {pm_Ac}
 fc = {pm_fc}
 
-# 时间轴
+# 时域波形
 t = np.linspace(0, 1, 3000)
-
-# 消息信号、载波、PM 已调信号
 message = Am * np.cos(2 * np.pi * fm * t)
 carrier = Ac * np.cos(2 * np.pi * fc * t)
 pm_sig = Ac * np.cos(2 * np.pi * fc * t + kp * np.cos(2 * np.pi * fm * t))
 
-# 绘图
-fig, ax = plt.subplots(figsize=(10, 3.8), dpi=100)
+# 频域频谱：NumPy FFT 计算，频率分辨率 1 Hz
+fs = 20000
+n_fft = 20000
+t_sig = np.arange(n_fft) / fs
+s_fft = Ac * np.cos(2 * np.pi * fc * t_sig + kp * np.cos(2 * np.pi * fm * t_sig))
+freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
+mag = 2.0 * np.abs(np.fft.rfft(s_fft)) / n_fft
+norm = Ac if Ac > 1e-9 else 1.0
+half_span = float(int(np.ceil(max(2.0 * fm, 1.6 * kp * fm + 2.0 * fm, 20.0) / 20.0)) * 20)
+mask = (freqs >= max(0.0, fc - half_span)) & (freqs <= fc + half_span)
+
+# 绘图：上方时域波形，下方已调信号幅度谱
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.5), dpi=100)
 fig.patch.set_facecolor('white')
-ax.set_facecolor('white')
-ax.plot(t, message, color='red', label='消息信号', linewidth=1.2)
-ax.plot(t, carrier, color='green', label='载波', linewidth=1.2)
-ax.plot(t, pm_sig, color='blue', label='已调信号', linewidth=1.2)
-ax.set_xlabel('时间 (s)')
-ax.set_ylabel('幅度')
-ax.set_xlim(0, 1)
-ax.set_ylim(-6, 6)
-ax.grid(True, color='lightgray', alpha=0.25)
-ax.tick_params(labelsize=9)
-ax.spines['top'].set_visible(False)
-ax.spines['right'].set_visible(False)
-ax.legend(frameon=False, loc='upper right')
+ax1.plot(t, message, color='red', label='消息信号', linewidth=1.2)
+ax1.plot(t, carrier, color='green', label='载波', linewidth=1.2)
+ax1.plot(t, pm_sig, color='blue', label='已调信号', linewidth=1.2)
+ax1.set_title('PM 时域波形')
+ax1.set_xlabel('时间 (s)')
+ax1.set_ylabel('幅度')
+ax1.set_xlim(0, 1)
+ax1.set_ylim(-6, 6)
+ax1.grid(True, color='lightgray', alpha=0.25)
+ax1.tick_params(labelsize=9)
+ax1.legend(frameon=False, loc='upper right', ncol=3)
+
+ax2.vlines(freqs[mask], 0, (mag / norm)[mask], color='#3498db', linewidth=1.2)
+ax2.set_title('PM 已调信号频谱（FFT 幅度谱，按载波幅度归一化）')
+ax2.set_xlabel('频率 (Hz)')
+ax2.set_ylabel('归一化幅度')
+ax2.set_ylim(0, 1.15)
+ax2.grid(True, color='lightgray', alpha=0.25)
+ax2.tick_params(labelsize=9)
+plt.tight_layout()
 plt.show()
 """
         with st.expander("📄 查看生成此波形的 Python 代码", expanded=False):
